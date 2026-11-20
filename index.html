@@ -34,7 +34,7 @@
     gap:10px;
     margin-top:10px;
   }
-  #chart, #ahorrosChart, #negocioChart{
+  #chart, #ahorrosChart, #negocioChart, #accionesEvolucionChart, #accionesPosChart{
     touch-action: pan-y;
   }
   .alert-log-list .log-item{
@@ -144,37 +144,120 @@
   <h2 class="sr-only">Seguimiento de la cotización del dólar oficial y blue con gráfico histórico y alertas configurables</h2>
 
   <section id="view-acciones" class="view" hidden>
-    <p class="section-title">Composición de la cartera</p>
+    <div class="wallets">
+      <div class="wallet-card wallet-ars">
+        <span class="wallet-label">Cartera en pesos</span>
+        <span class="wallet-value" id="accValorArs">$ 0</span>
+        <span class="wallet-equiv" id="accValorArsEquiv"></span>
+        <div class="wallet-sub">
+          <span>Invertido <b id="accInvArs">$ 0</b></span>
+          <span>Resultado <b id="accResArs" class="ing">$ 0</b></span>
+        </div>
+      </div>
+      <div class="wallet-card wallet-usd">
+        <span class="wallet-label">Cartera en dólares</span>
+        <span class="wallet-value" id="accValorUsd">US$ 0</span>
+        <span class="wallet-equiv" id="accValorUsdEquiv"></span>
+        <div class="wallet-sub">
+          <span>Invertido <b id="accInvUsd">US$ 0</b></span>
+          <span>Resultado <b id="accResUsd" class="ing">US$ 0</b></span>
+        </div>
+      </div>
+    </div>
+    <p class="gastos-usd" id="accTotalLinea" style="margin-bottom:6px;"></p>
+    <p class="gastos-usd" id="accCotizStatus" style="margin-bottom:10px;"></p>
+    <div class="actions" style="margin-bottom:22px;">
+      <button type="button" class="ghost" id="accRefreshBtn">Actualizar precios</button>
+    </div>
+
+    <p class="section-title">Composición de la cartera (por valor de mercado)</p>
     <div class="acciones-chart-wrap">
-      <canvas id="accionesChart" role="img" aria-label="Gráfico de torta con la proporción de acciones por empresa sobre el total">Cargando datos del gráfico.</canvas>
+      <canvas id="accionesChart" role="img" aria-label="Gráfico de torta con la proporción de cada empresa o fondo según su valor de mercado">Cargando datos del gráfico.</canvas>
       <p class="log-empty acciones-empty-msg">Todavía no cargaste acciones.</p>
     </div>
     <p class="gastos-usd" id="accionesInvertidoTotal"></p>
     <p class="gastos-usd" id="accionesGananciaRealizada"></p>
     <div class="legend acciones-legend" id="accionesLegend"></div>
 
-    <p class="section-title">Tenencias por empresa</p>
+    <p class="section-title">Evolución de la cartera</p>
+    <div class="chart-wrap">
+      <div class="legend">
+        <span><span class="dot" style="background:#d9a441"></span>Valor (pesos)</span>
+        <span><span class="dot" style="background:#9a9689"></span>Invertido (pesos)</span>
+        <span><span class="dot" style="background:#3fb897"></span>Valor (US$ al CCL)</span>
+      </div>
+      <canvas id="accionesEvolucionChart" role="img" aria-label="Gráfico de evolución diaria del valor de tu cartera en pesos y en dólares, comparado con lo invertido">Cargando datos del gráfico.</canvas>
+    </div>
+    <p class="chart-note" id="accionesEvolucionNote"></p>
+
+    <p class="section-title">Evolución por posición</p>
+    <div class="range-toggle" id="accPosModoToggle">
+      <button type="button" data-modo="valor" class="active">Valor de mercado</button>
+      <button type="button" data-modo="invertido">Invertido acumulado</button>
+    </div>
+    <div class="chart-wrap">
+      <div class="legend" id="accionesPosLegend"></div>
+      <canvas id="accionesPosChart" role="img" aria-label="Gráfico con una línea por cada posición que muestra cómo crece o decrece su valor, o lo invertido, a medida que acumulás cantidad">Cargando datos del gráfico.</canvas>
+    </div>
+    <p class="chart-note" id="accionesPosNote"></p>
+
+    <p class="section-title">Tenencias</p>
     <div class="gasto-list" id="accionesTenenciasList">
       <p class="log-empty">Todavía no cargaste acciones.</p>
     </div>
 
-    <div class="venta-panel" id="ventaAccionPanel" hidden>
-      <p class="section-title" style="margin-bottom:10px;">Vender acciones</p>
-      <p class="venta-panel-nombre" id="ventaAccionNombre"></p>
-      <div class="gasto-toggle-row">
-        <div class="gasto-type-toggle" id="ventaAccionMonedaToggle">
-          <button type="button" class="type-btn moneda active" data-moneda="ARS">Pesos</button>
-          <button type="button" class="type-btn moneda" data-moneda="USD">Dólares</button>
-        </div>
-      </div>
+    <div class="venta-panel panel-form" id="ventaAccionPanel" hidden>
+      <p class="section-title" style="margin-bottom:0;">Vender</p>
+      <p class="venta-panel-nombre" id="ventaAccionNombre" style="margin-bottom:0;"></p>
       <div class="gasto-row">
         <input type="number" id="ventaAccionCantidad" placeholder="Cantidad a vender" min="0" step="any">
-        <input type="number" id="ventaAccionPrecio" placeholder="Precio de venta por acción" min="0" step="any">
+        <input type="number" id="ventaAccionPrecio" placeholder="Precio de venta por unidad" min="0" step="any">
       </div>
-      <input type="date" id="ventaAccionFecha">
-      <div class="venta-panel-actions">
-        <button class="primary" id="ventaAccionConfirmar">Confirmar venta</button>
-        <button class="ghost" id="ventaAccionCancelar">Cancelar</button>
+      <div class="gasto-row">
+        <input type="number" id="ventaAccionComision" placeholder="Comisión + derechos (opcional)" min="0" step="any">
+        <input type="date" id="ventaAccionFecha">
+      </div>
+      <label class="check-row"><input type="checkbox" id="ventaAccionAcreditar"> Acreditar el neto en mis Ahorros (como ingreso)</label>
+      <div class="venta-panel-actions" style="margin-top:0;">
+        <button type="button" class="primary" id="ventaAccionConfirmar">Confirmar venta</button>
+        <button type="button" class="ghost" id="ventaAccionCancelar">Cancelar</button>
+      </div>
+    </div>
+
+    <div class="venta-panel panel-form" id="posPanel" hidden>
+      <p class="section-title" style="margin-bottom:0;">Precio y alertas</p>
+      <p class="venta-panel-nombre" id="posPanelNombre" style="margin-bottom:0;"></p>
+      <div class="gasto-row">
+        <select id="posInstrumento" aria-label="Tipo de instrumento">
+          <option value="cedear">CEDEAR</option>
+          <option value="accion">Acción</option>
+          <option value="fondo">Fondo común (cuotapartes)</option>
+        </select>
+        <input type="text" id="posTicker" placeholder="Ticker (ej. NVDA, YPFD)" style="text-transform:uppercase;">
+      </div>
+      <input type="number" id="posPrecioManual" placeholder="Precio actual cargado a mano (opcional)" min="0" step="any">
+      <label class="check-row"><input type="checkbox" id="posUsarManual"> Usar siempre este precio (ignorar la cotización automática)</label>
+      <div class="gasto-row">
+        <input type="number" id="posAlertaCaida" placeholder="Avisar si cae (%) vs. mi compra" min="0" step="any">
+        <input type="number" id="posAlertaSuba" placeholder="Avisar si sube (%) vs. mi compra" min="0" step="any">
+      </div>
+      <input type="number" id="posObjetivo" placeholder="Precio objetivo (aviso al alcanzarlo)" min="0" step="any">
+      <p class="gap-help" style="margin:0;">En los fondos no hay cotización automática: cargá a mano el valor de la cuotaparte que ves en IOL. Los avisos se revisan cada 15 minutos mientras la app esté abierta.</p>
+      <div class="venta-panel-actions" style="margin-top:0;">
+        <button type="button" class="primary" id="posGuardar">Guardar</button>
+        <button type="button" class="ghost" id="posCancelar">Cancelar</button>
+      </div>
+    </div>
+
+    <div class="threshold-group" style="margin:16px 0 20px;">
+      <div class="group-title">Meta de rendimiento (para tus fondos)</div>
+      <label>Rendimiento anual al que apuntás, para comparar el de cada fondo</label>
+      <div class="fields gap-fields">
+        <input type="number" id="accMetaAnual" placeholder="Ej. 31" min="0" step="0.5">
+        <span class="gap-suffix">%</span>
+      </div>
+      <div class="actions" style="margin-top:10px;">
+        <button type="button" class="ghost" id="accSaveMeta">Guardar meta</button>
       </div>
     </div>
 
@@ -186,12 +269,22 @@
           <button type="button" class="type-btn moneda" data-moneda="USD">Dólares</button>
         </div>
       </div>
-      <input type="text" id="accionEmpresa" placeholder="Empresa (ej. YPF, Apple, Mercado Libre)" style="text-transform:uppercase;" required>
+      <select id="accionInstrumento" aria-label="Tipo de instrumento">
+        <option value="cedear">CEDEAR</option>
+        <option value="accion">Acción</option>
+        <option value="fondo">Fondo común (cuotapartes)</option>
+      </select>
+      <input type="text" id="accionEmpresa" placeholder="Nombre (ej. NVIDIA, YPF, Premier Capital)" style="text-transform:uppercase;" required>
+      <input type="text" id="accionTicker" placeholder="Ticker para la cotización automática (ej. NVDA, YPFD). En fondos, dejalo vacío" style="text-transform:uppercase;">
       <div class="gasto-row">
-        <input type="number" id="accionCantidad" placeholder="Cantidad de acciones" min="0" step="any" required>
-        <input type="number" id="accionPrecio" placeholder="Precio por acción en ARS" min="0" step="any" required>
+        <input type="number" id="accionCantidad" placeholder="Cantidad" min="0" step="any" required>
+        <input type="number" id="accionPrecio" placeholder="Precio por unidad en ARS" min="0" step="any" required>
       </div>
-      <input type="date" id="accionFecha">
+      <div class="gasto-row">
+        <input type="number" id="accionComision" placeholder="Comisión + derechos (opcional)" min="0" step="any">
+        <input type="date" id="accionFecha">
+      </div>
+      <label class="check-row"><input type="checkbox" id="accionDescontar"> Descontar el total de mis Ahorros (como egreso)</label>
       <button type="submit" class="primary">Agregar compra</button>
     </form>
 
@@ -208,12 +301,14 @@
     <div class="pagination" id="accionesVentasListPagination" data-for="accionesVentasList"></div>
 
     <p class="foot-note">
-      El gráfico de torta muestra qué porcentaje de tus acciones totales corresponde a cada
-      empresa, según la cantidad de acciones que tenés hoy (no según el monto invertido). El
-      "Invertido total" es a precio de compra, no al valor de mercado actual (esta app no
-      consulta cotizaciones de acciones). La ganancia o pérdida de cada venta se calcula contra
-      el precio promedio de compra de esa empresa, no contra una compra puntual. Se guarda en la
-      nube (Firebase) y se sincroniza entre tus dispositivos.
+      La cartera se valúa con la cotización automática de CEDEARs y acciones (data912, con unas
+      2 horas de demora) o con el precio que cargues a mano; los fondos siempre van a mano. Las
+      posiciones sin precio se cuentan a costo. El costo incluye las comisiones, y la ganancia de
+      cada venta se calcula, ya con su comisión, contra el precio promedio de compra de esa
+      posición. El rendimiento en dólares usa el CCL de la fecha de cada compra, y la inflación es
+      la de los meses completos posteriores a la fecha promedio de compra (aproximada). Cada día
+      que abrís la app se guarda una foto del valor de la cartera para dibujar su evolución. Se
+      guarda en la nube (Firebase) y se sincroniza entre tus dispositivos.
     </p>
   </section>
 
@@ -315,6 +410,33 @@
       <span class="wallet-label">Patrimonio total</span>
       <span class="wallet-value" id="patrimonioTotal" style="display:block;">$ 0</span>
       <p class="gastos-usd" id="patrimonioBreakdown" style="margin-top:4px;"></p>
+      <div class="patrimonio-grid">
+        <div class="pg-item">
+          <span class="wallet-label">Caja en pesos</span>
+          <span class="pg-value" id="pgCajaPesos">$ 0</span>
+          <span class="wallet-equiv" id="pgCajaPesosSub"></span>
+        </div>
+        <div class="pg-item">
+          <span class="wallet-label">Stock Paletas (pesos)</span>
+          <span class="pg-value" id="pgStockPesos">$ 0</span>
+          <span class="wallet-equiv" id="pgStockPesosSub"></span>
+        </div>
+        <div class="pg-item">
+          <span class="wallet-label">Acciones e inversiones (pesos)</span>
+          <span class="pg-value" id="pgInversiones">$ 0</span>
+          <span class="wallet-equiv" id="pgInversionesSub"></span>
+        </div>
+        <div class="pg-item">
+          <span class="wallet-label">Dólares</span>
+          <span class="pg-value" id="pgDolares">US$ 0</span>
+          <span class="wallet-equiv" id="pgDolaresSub"></span>
+        </div>
+        <div class="pg-item pg-total">
+          <span class="wallet-label">Total en pesos (todo lo que no son dólares)</span>
+          <span class="pg-value" id="pgTotalPesos">$ 0</span>
+          <span class="wallet-equiv" id="pgTotalPesosSub"></span>
+        </div>
+      </div>
     </div>
     <div class="wallets">
       <div class="wallet-card wallet-ars">
@@ -349,6 +471,7 @@
         <span><span class="dot" style="background:#d9a441"></span>Ahorros (pesos)</span>
         <span><span class="dot" style="background:#3fb897"></span>Ahorros (dólares)</span>
         <span><span class="dot" style="background:#218ad9"></span>Stock (pesos)</span>
+        <span><span class="dot" style="background:#b07ae0"></span>Acciones e inversiones</span>
       </div>
       <canvas id="ahorrosChart" role="img" aria-label="Gráfico de evolución de tus ahorros en pesos y en dólares, y del stock invertido en Paletas convertido a pesos">Cargando datos del gráfico.</canvas>
     </div>

@@ -222,6 +222,10 @@
       const items = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
       allAlertas = items.sort((a,b) => sortKeyMillis(b) - sortKeyMillis(a));
       renderAlertas();
+      // Recién con el historial cargado se revisan las alertas de la cartera,
+      // para no repetir avisos que ya se dispararon hoy.
+      alertasListas = true;
+      checkAccionesAlertas();
     }, (err)=> console.error('Error sincronizando alertas', err));
   }
 
@@ -474,6 +478,7 @@
       gastosController.render();
       negocioController.render();
       renderNegocioChart();
+      renderAcciones();
       renderPatrimonio();
       if(liveOficial && liveBlue) checkThresholds(liveOficial.venta, liveBlue.venta);
       checkStockEstancado();
@@ -1099,7 +1104,7 @@
     const form = document.getElementById('productoForm');
     if(!form) return;
 
-    fechaInput.value = new Date().toISOString().slice(0,10);
+    fechaInput.value = todayKey();
 
     monedaToggle.addEventListener('click', (ev)=>{
       const btn = ev.target.closest('.type-btn');
@@ -1114,7 +1119,7 @@
       ev.preventDefault();
       const nombreBase = nombreInput.value.trim();
       const costo = parseFloat(costoInput.value);
-      const fechaCompra = fechaInput.value || new Date().toISOString().slice(0,10);
+      const fechaCompra = fechaInput.value || todayKey();
       const cantidadRaw = cantidadInput ? parseInt(cantidadInput.value, 10) : 1;
       const cantidad = Math.min(200, Math.max(1, isNaN(cantidadRaw) ? 1 : cantidadRaw));
       if(!nombreBase || !costo || costo <= 0) return;
@@ -1136,7 +1141,7 @@
         }
         await batch.commit();
         form.reset();
-        fechaInput.value = new Date().toISOString().slice(0,10);
+        fechaInput.value = todayKey();
         if(cantidadInput) cantidadInput.value = '1';
         productoMonedaSeleccionada = 'ARS';
         monedaToggle.querySelectorAll('.type-btn').forEach(b=>b.classList.remove('active'));
@@ -1173,7 +1178,7 @@
         const costoFmt = p.moneda === 'USD' ? fmtUsd(p.costo) : fmt(p.costo);
         panelNombre.textContent = p.nombre + ' (' + p.moneda + ') · costo ' + costoFmt;
         precioInput.value = '';
-        fechaInput.value = new Date().toISOString().slice(0,10);
+        fechaInput.value = todayKey();
         panel.removeAttribute('hidden');
         precioInput.focus();
         return;
@@ -1194,7 +1199,7 @@
       const p = allProductos.find(x => x.id === ventaProductoId);
       if(!p) return;
       const precioVenta = parseFloat(precioInput.value);
-      const fechaVenta = fechaInput.value || new Date().toISOString().slice(0,10);
+      const fechaVenta = fechaInput.value || todayKey();
       if(precioVenta === '' || isNaN(precioVenta) || precioVenta < 0){
         alert('Ingresá un precio de venta válido.');
         return;
@@ -1215,12 +1220,13 @@
     });
   }
 
-  // ---------- Patrimonio total (Ahorros + caja Paletas + stock invertido en Paletas) ----------
+  // ---------- Patrimonio total (Ahorros + caja y stock de Paletas + acciones e inversiones) ----------
 
   function renderPatrimonio(){
     const totalEl = document.getElementById('patrimonioTotal');
     const breakdownEl = document.getElementById('patrimonioBreakdown');
     if(!totalEl) return;
+    const setTexto = (id, txt) => { const el = document.getElementById(id); if(el) el.textContent = txt; };
 
     const sumaMovs = (seccion, moneda) => allMovimientos
       .filter(m => getSeccion(m) === seccion && m.moneda === moneda)
@@ -1235,17 +1241,47 @@
     const stockArs = enStock.filter(p => p.moneda === 'ARS').reduce((s,p) => s + (p.costo || 0), 0);
     const stockUsd = enStock.filter(p => p.moneda === 'USD').reduce((s,p) => s + (p.costo || 0), 0);
 
-    const totalArs = ahorroArs + negocioArs + stockArs;
-    const totalUsd = ahorroUsd + negocioUsd + stockUsd;
+    // Acciones, CEDEARs y fondos a valor de mercado (a costo si todavía no tienen precio)
+    const cartera = calcularCartera();
+
+    // Todo lo que no son dólares: caja en pesos + stock de Paletas + inversiones en pesos
+    const cajaPesos = ahorroArs + negocioArs;
+    const totalSinDolares = cajaPesos + stockArs + cartera.valorArs;
+    // Todo lo que está en dólares, incluidas las inversiones compradas en dólares
+    const totalDolares = ahorroUsd + negocioUsd + stockUsd + cartera.valorUsd;
     const rate = blueAvgRate();
 
     totalEl.textContent = rate
-      ? fmt(totalArs + totalUsd * rate)
-      : fmt(totalArs) + ' + ' + fmtUsd(totalUsd);
+      ? fmt(totalSinDolares + totalDolares * rate)
+      : fmt(totalSinDolares) + ' + ' + fmtUsd(totalDolares);
+    breakdownEl.textContent = rate
+      ? 'Pesos + dólares al blue promedio (' + fmt(rate) + '), con acciones e inversiones incluidas.'
+      : '';
 
-    breakdownEl.textContent = 'Ahorros: ' + fmt(ahorroArs) + ' + ' + fmtUsd(ahorroUsd)
-      + ' · Caja Paletas: ' + fmt(negocioArs) + ' + ' + fmtUsd(negocioUsd)
-      + ' · Stock Paletas: ' + fmt(stockArs) + ' + ' + fmtUsd(stockUsd);
+    setTexto('pgCajaPesos', fmt(cajaPesos));
+    setTexto('pgCajaPesosSub', 'Ahorros ' + fmt(ahorroArs) + ' · Caja Paletas ' + fmt(negocioArs));
+
+    setTexto('pgStockPesos', fmt(stockArs));
+    setTexto('pgStockPesosSub', 'Mercadería sin vender, a costo');
+
+    setTexto('pgInversiones', fmt(cartera.valorArs));
+    let subInv = cartera.posiciones.length
+      ? 'Invertido ' + fmt(cartera.invertidoArs)
+        + (cartera.baseConPrecioArs > 0
+          ? ' · Resultado ' + (cartera.gananciaNoRealArs >= 0 ? '+' : '−') + fmt(Math.abs(cartera.gananciaNoRealArs))
+          : '')
+      : 'Todavía no cargaste inversiones';
+    if(cartera.sinPrecio > 0) subInv += ' · ' + cartera.sinPrecio + ' sin precio (a costo)';
+    setTexto('pgInversionesSub', subInv);
+
+    setTexto('pgDolares', fmtUsd(totalDolares));
+    setTexto('pgDolaresSub',
+      'Ahorros ' + fmtUsd(ahorroUsd) + ' · Caja Paletas ' + fmtUsd(negocioUsd)
+      + ' · Stock ' + fmtUsd(stockUsd) + ' · Inversiones ' + fmtUsd(cartera.valorUsd)
+      + (rate ? ' · ≈ ' + fmt(totalDolares * rate) : ''));
+
+    setTexto('pgTotalPesos', fmt(totalSinDolares));
+    setTexto('pgTotalPesosSub', 'Caja en pesos + Stock Paletas + Acciones e inversiones, sin contar los dólares');
   }
 
   function initMovimientosSync(){
@@ -1360,6 +1396,8 @@
     const usdSeries = [];
     const paletasPesosSeries = [];
     const totalPesosSeries = []; // solo para el tooltip: no se dibuja como línea
+    const accionesSeries = [];   // valor de la cartera (foto diaria), en pesos; null antes de la primera foto
+    let snapIdx = 0, ultimoSnap = null;
     for(let i = 0; i < days; i++){
       const d = new Date(startDate);
       d.setDate(d.getDate() + i);
@@ -1384,9 +1422,14 @@
       const cajaPesos = runningCajaArs + runningCajaUsd * rate;
       paletasPesosSeries.push(stockPesos + cajaPesos);
       // Total del día en pesos: pesos ahorrados + dólares al blue de ese día + Paletas (caja + stock)
-      totalPesosSeries.push(runningArs + runningUsd * rate + stockPesos + cajaPesos);
+      while(snapIdx < allSnapshots.length && (allSnapshots[snapIdx].fecha || allSnapshots[snapIdx].id) <= key){
+        ultimoSnap = allSnapshots[snapIdx]; snapIdx++;
+      }
+      const accPesos = ultimoSnap && ultimoSnap.valorTotalArs != null ? ultimoSnap.valorTotalArs : null;
+      accionesSeries.push(accPesos);
+      totalPesosSeries.push(runningArs + runningUsd * rate + stockPesos + cajaPesos + (accPesos || 0));
     }
-    return { labels, arsSeries, usdSeries, paletasPesosSeries, totalPesosSeries };
+    return { labels, arsSeries, usdSeries, paletasPesosSeries, accionesSeries, totalPesosSeries };
   }
 
   function renderAhorrosChart(){
@@ -1431,6 +1474,18 @@
             pointRadius:0,
             tension:0.25,
             fill:true,
+            yAxisID:'y',
+          },
+          {
+            label:'Acciones e inversiones',
+            data: series.accionesSeries,
+            borderColor:'#b07ae0',
+            backgroundColor:'rgba(176,122,224,0.06)',
+            borderWidth:2,
+            pointRadius:0,
+            tension:0.25,
+            fill:true,
+            spanGaps:false,
             yAxisID:'y',
           },
         ],
@@ -1617,12 +1672,89 @@
     });
   }
 
-  // ---------- Acciones: cartera de acciones (torta por participación + tenencias + ventas) ----------
+  // ---------- Acciones: cartera (CEDEARs, acciones y fondos) con precios, rendimiento vs dólar e inflación ----------
 
   let allAcciones = [];
+  let allPreciosMeta = [];          // metadatos por posición: ticker, tipo, precio manual, alertas
+  let allSnapshots = [];            // foto diaria del valor de la cartera
   let accionesChart = null;
+  let accionesEvolucionChart = null;
+  let accionesPosChart = null;
+  let accionesPosModo = 'valor';
   let ventaAccionEmpresa = null;
+  let posPanelId = null;
+  let accionesAuto = { map:{}, ts:null, error:false, intentado:false };
+  let cclHistData = [];
+  let cclLookup = null;
+  let liveCcl = null;
+  let inflacionData = [];
+  let accionesSettings = { metaAnual: 31 };
+  let alertasListas = false;
+  let ultimoSnapshotJson = '';
+  const avisosAccionesEnviados = new Set();
+
   const ACCIONES_COLORS = ['#d9a441','#3fb897','#218ad9','#c96fd0','#e0665c','#7fae4f','#e0a5d0','#7a8fa6','#e0c65c','#5c7fe0'];
+  const INSTRUMENTO_LABEL = { cedear:'CEDEAR', accion:'Acción', fondo:'Fondo' };
+  // Nombres comunes que no coinciden con el ticker de BYMA
+  const TICKER_ALIAS = { 'YPF':'YPFD' };
+
+  const DATA912_STOCKS_URL = 'https://data912.com/live/arg_stocks';
+  const DATA912_CEDEARS_URL = 'https://data912.com/live/arg_cedears';
+  const CCL_HIST_URL = 'https://api.argentinadatos.com/v1/cotizaciones/dolares/contadoconliquidacion';
+  const LIVE_CCL_URL = 'https://dolarapi.com/v1/dolares/contadoconliquidacion';
+  const INFLACION_URL = 'https://api.argentinadatos.com/v1/finanzas/indices/inflacion';
+
+  const preciosRef = db.collection('preciosAcciones');
+  const snapshotsRef = db.collection('accionesSnapshots');
+  const accionesSettingsRef = db.collection('settings').doc('acciones');
+
+  // ----- helpers -----
+
+  function esc(s){
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
+  function slugEmpresa(nombre){
+    return String(nombre || '').normalize('NFD').replace(/[̀-ͯ]/g,'')
+      .replace(/[^A-Za-z0-9]+/g,'_').replace(/^_+|_+$/g,'') || 'X';
+  }
+
+  function posId(empresa, moneda){ return slugEmpresa(empresa) + '_' + (moneda === 'USD' ? 'USD' : 'ARS'); }
+
+  function metaDe(id){ return allPreciosMeta.find(m => m.id === id) || null; }
+
+  function fmtMoneda(n, moneda){ return moneda === 'USD' ? fmtUsd(n) : fmt(n); }
+
+  function fmtPrecio(n, moneda){
+    if(n == null || isNaN(n)) return '—';
+    if(moneda === 'USD') return fmtUsd(n);
+    return n.toLocaleString('es-AR', { style:'currency', currency:'ARS', minimumFractionDigits:2, maximumFractionDigits:2 });
+  }
+
+  function fmtCant(n){
+    if(n == null || isNaN(n)) return '—';
+    return String(+Number(n).toFixed(4));
+  }
+
+  function pctTxt(frac){
+    if(frac == null || isNaN(frac)) return '—';
+    return (frac >= 0 ? '+' : '−') + (Math.abs(frac) * 100).toFixed(1) + '%';
+  }
+
+  function colorPct(frac){
+    return '<span class="'+(frac >= 0 ? 'pos-up' : 'pos-down')+'">'+pctTxt(frac)+'</span>';
+  }
+
+  function colorMonto(n, moneda){
+    return '<span class="'+(n >= 0 ? 'pos-up' : 'pos-down')+'">'+(n >= 0 ? '+' : '−')+fmtMoneda(Math.abs(n), moneda)+'</span>';
+  }
+
+  function redondear2(n){ return Math.round(n * 100) / 100; }
+
+  function dateKeyDeMs(ms){
+    const d = new Date(ms);
+    return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+  }
 
   function colorParaEmpresa(nombre, index){
     // Color estable por empresa (mismo color siempre, sin importar el orden),
@@ -1643,32 +1775,92 @@
 
   function esVenta(a){ return a.tipo === 'venta'; }
 
-  function emptyMonedaStats(){
-    return { cantidadComprada:0, invertido:0, cantidadVendida:0, ingresoVenta:0, precioProm:0, cantidadActual:0, invertidoActual:0, ganancia:0 };
+  // ----- tipo de cambio e inflación -----
+
+  function buildRateLookupFromArray(arr){
+    const byDate = {};
+    arr.forEach(d => { if(d && d.fecha && d.venta != null) byDate[d.fecha] = d.venta; });
+    const keys = Object.keys(byDate).sort();
+    return function(dateKey){
+      if(!keys.length) return null;
+      if(byDate[dateKey] != null) return byDate[dateKey];
+      let rate = null;
+      for(let i = keys.length - 1; i >= 0; i--){
+        if(keys[i] <= dateKey){ rate = byDate[keys[i]]; break; }
+      }
+      if(rate == null) rate = byDate[keys[0]];
+      return rate;
+    };
   }
 
-  // Agrupa compras y ventas por empresa y moneda usando costo promedio ponderado:
-  // el precio promedio de compra no cambia al vender, así que la ganancia de cada
-  // venta se calcula contra ese promedio (no contra una compra puntual).
+  // CCL de cada fecha de compra; si el histórico del CCL no cargó, usa el blue.
+  function rateLookupAcciones(){
+    if(cclLookup) return cclLookup;
+    return buildBlueRateLookup();
+  }
+
+  function cclNowInfo(){
+    if(liveCcl && liveCcl.venta) return { rate: liveCcl.venta, tipo:'CCL' };
+    const r = blueAvgRate();
+    return r ? { rate: r, tipo:'blue, porque el CCL no está disponible' } : { rate: null, tipo:'' };
+  }
+
+  // Inflación acumulada de los meses completos posteriores al mes de la fecha dada.
+  function inflacionDesde(dateKey){
+    if(!inflacionData.length) return null;
+    const mesCompra = dateKey.slice(0,7);
+    let factor = 1;
+    inflacionData.forEach(d => {
+      const mes = (d.fecha || '').slice(0,7);
+      if(mes > mesCompra) factor *= 1 + (Number(d.valor) || 0) / 100;
+    });
+    return factor - 1;
+  }
+
+  // ----- agrupación y valuación -----
+
+  function emptyMonedaStats(){
+    return {
+      cantidadComprada:0, invertido:0, cantidadVendida:0, ingresoVenta:0, precioProm:0,
+      cantidadActual:0, invertidoActual:0, ganancia:0, compras:[], ticker:'', instrumento:'',
+    };
+  }
+
+  // Agrupa compras y ventas por empresa y moneda usando costo promedio ponderado.
+  // El costo incluye la comisión de compra; el ingreso de una venta es neto de su comisión.
   function agruparTenencias(){
     const map = {};
     allAcciones.forEach(a => {
       if(!map[a.empresa]) map[a.empresa] = { empresa: a.empresa, ARS: emptyMonedaStats(), USD: emptyMonedaStats() };
       const bucket = map[a.empresa][a.moneda === 'USD' ? 'USD' : 'ARS'];
+      const comision = Number(a.comision) || 0;
       if(esVenta(a)){
         bucket.cantidadVendida += a.cantidad;
-        bucket.ingresoVenta += a.cantidad * a.precio;
+        bucket.ingresoVenta += a.cantidad * a.precio - comision;
       }else{
+        const costo = a.cantidad * a.precio + comision;
         bucket.cantidadComprada += a.cantidad;
-        bucket.invertido += a.cantidad * a.precio;
+        bucket.invertido += costo;
+        bucket.compras.push({
+          fecha: a.fecha,
+          ms: new Date((a.fecha || todayKey()) + 'T00:00:00').getTime(),
+          cantidad: a.cantidad,
+          costo,
+        });
+        // allAcciones viene de lo más nuevo a lo más viejo: se queda con el dato más reciente
+        if(!bucket.ticker && a.ticker) bucket.ticker = a.ticker;
+        if(!bucket.instrumento && a.instrumento) bucket.instrumento = a.instrumento;
       }
     });
     const tenencias = Object.values(map).map(t => {
       ['ARS','USD'].forEach(moneda => {
         const b = t[moneda];
+        const meta = metaDe(posId(t.empresa, moneda));
+        b.ticker = ((meta && meta.ticker) || b.ticker || TICKER_ALIAS[t.empresa] || t.empresa || '').toUpperCase();
+        b.instrumento = (meta && meta.instrumento) || b.instrumento || 'accion';
         b.cantidadActual = b.cantidadComprada - b.cantidadVendida;
         b.precioProm = b.cantidadComprada ? b.invertido / b.cantidadComprada : 0;
-        b.invertidoActual = b.precioProm * b.cantidadActual;
+        b.invertidoActual = b.precioProm * Math.max(0, b.cantidadActual);
         b.ganancia = b.ingresoVenta - (b.precioProm * b.cantidadVendida);
       });
       t.cantidadTotalActual = t.ARS.cantidadActual + t.USD.cantidadActual;
@@ -1676,61 +1868,358 @@
       t.gananciaTotalUsd = t.USD.ganancia;
       return t;
     });
-    return tenencias.sort((a,b) => b.cantidadTotalActual - a.cantidadTotalActual || a.empresa.localeCompare(b.empresa));
+    return tenencias.sort((a,b) => a.empresa.localeCompare(b.empresa));
   }
 
-  function renderAccionesChart(){
+  // Precio actual de una posición: cotización automática (no aplica a fondos) o el precio cargado a mano.
+  function resolverPrecio(b, meta){
+    const manual = (meta && Number(meta.precioManual) > 0) ? Number(meta.precioManual) : null;
+    const autoPx = (b.instrumento !== 'fondo' && b.ticker) ? accionesAuto.map[b.ticker.toUpperCase()] : null;
+    if(meta && meta.usarManual && manual) return { precio: manual, fuente:'manual', fecha: meta.fechaPrecio || '' };
+    if(autoPx) return { precio: autoPx, fuente:'auto', fecha:'' };
+    if(manual) return { precio: manual, fuente:'manual', fecha: meta ? (meta.fechaPrecio || '') : '' };
+    return null;
+  }
+
+  // Valúa todas las posiciones abiertas. Es la única fuente de números de la cartera:
+  // la usan la pantalla de Acciones, el Patrimonio, las alertas y la foto diaria.
+  function calcularCartera(){
+    const tenencias = agruparTenencias();
+    const info = cclNowInfo();
+    const rateNow = info.rate;
+    const rateFor = rateLookupAcciones();
+    const hoyMs = new Date(todayKey() + 'T00:00:00').getTime();
+    const out = {
+      posiciones: [], valorArs:0, valorUsd:0, invertidoArs:0, invertidoUsd:0,
+      gananciaNoRealArs:0, gananciaNoRealUsd:0, baseConPrecioArs:0, baseConPrecioUsd:0,
+      sinPrecio:0, rateNow, rateTipo: info.tipo, totalPesosEq:0,
+    };
+
+    tenencias.forEach(t => {
+      ['ARS','USD'].forEach(moneda => {
+        const b = t[moneda];
+        if(b.cantidadActual <= 1e-9) return;
+        const id = posId(t.empresa, moneda);
+        const meta = metaDe(id);
+        const precioInfo = resolverPrecio(b, meta);
+        const conPrecio = !!precioInfo;
+        const valorActual = conPrecio ? b.cantidadActual * precioInfo.precio : b.invertidoActual;
+        const gananciaNoReal = conPrecio ? valorActual - b.invertidoActual : 0;
+        const pctNoReal = (conPrecio && b.invertidoActual > 0) ? gananciaNoReal / b.invertidoActual : 0;
+
+        // Fecha promedio de compra, ponderada por lo gastado en cada una
+        let sumCosto = 0, sumMs = 0;
+        b.compras.forEach(c => { sumCosto += c.costo; sumMs += c.costo * c.ms; });
+        const msProm = sumCosto > 0 ? sumMs / sumCosto : hoyMs;
+        const fechaProm = dateKeyDeMs(msProm);
+        const dias = Math.max(0, Math.round((hoyMs - msProm) / 86400000));
+
+        // Costo de lo que queda, expresado en la otra moneda al tipo de cambio de cada compra
+        const frac = b.cantidadComprada > 0 ? b.cantidadActual / b.cantidadComprada : 0;
+        let costoOtra = 0, okRate = true;
+        b.compras.forEach(c => {
+          const r = rateFor(c.fecha);
+          if(!r){ okRate = false; return; }
+          costoOtra += (moneda === 'ARS' ? c.costo / r : c.costo * r);
+        });
+        costoOtra *= frac;
+
+        let rendUsd = null, rendArs = null;
+        if(conPrecio && okRate && rateNow && costoOtra > 0){
+          if(moneda === 'ARS'){
+            rendUsd = (valorActual / rateNow) / costoOtra - 1;
+            rendArs = pctNoReal;
+          }else{
+            rendArs = (valorActual * rateNow) / costoOtra - 1;
+            rendUsd = pctNoReal;
+          }
+        }
+        const infl = inflacionDesde(fechaProm);
+        const rendReal = (rendArs != null && infl != null) ? (1 + rendArs) / (1 + infl) - 1 : null;
+        const tea = (conPrecio && dias >= 1 && b.invertidoActual > 0) ? Math.pow(1 + pctNoReal, 365 / dias) - 1 : null;
+        const valorPesosEq = moneda === 'USD' ? (rateNow ? valorActual * rateNow : null) : valorActual;
+
+        out.posiciones.push({
+          id, empresa: t.empresa, moneda, ticker: b.ticker, instrumento: b.instrumento,
+          cantidad: b.cantidadActual, precioProm: b.precioProm,
+          precio: conPrecio ? precioInfo.precio : null,
+          fuente: conPrecio ? precioInfo.fuente : null,
+          fechaPrecio: conPrecio ? precioInfo.fecha : '',
+          conPrecio, valorActual, invertidoActual: b.invertidoActual,
+          gananciaNoReal, pctNoReal, valorPesosEq,
+          fechaProm, dias, rendUsd, rendArs, infl, rendReal, tea,
+          gananciaRealizada: b.ganancia, hayVentas: b.cantidadVendida > 0, meta,
+        });
+
+        if(moneda === 'USD'){
+          out.valorUsd += valorActual; out.invertidoUsd += b.invertidoActual;
+          if(conPrecio){ out.gananciaNoRealUsd += gananciaNoReal; out.baseConPrecioUsd += b.invertidoActual; }
+        }else{
+          out.valorArs += valorActual; out.invertidoArs += b.invertidoActual;
+          if(conPrecio){ out.gananciaNoRealArs += gananciaNoReal; out.baseConPrecioArs += b.invertidoActual; }
+        }
+        if(!conPrecio) out.sinPrecio++;
+        if(valorPesosEq != null) out.totalPesosEq += valorPesosEq;
+      });
+    });
+
+    out.posiciones.sort((a,b) => (b.valorPesosEq || 0) - (a.valorPesosEq || 0));
+    return out;
+  }
+
+  // ----- cotizaciones automáticas -----
+
+  async function fetchPreciosAuto(){
+    accionesAuto.intentado = true;
+    try{
+      const [stRes, ceRes] = await Promise.all([fetch(DATA912_STOCKS_URL), fetch(DATA912_CEDEARS_URL)]);
+      const map = {};
+      const cargar = async (res) => {
+        if(!res.ok) return;
+        const arr = await res.json();
+        if(!Array.isArray(arr)) return;
+        arr.forEach(r => {
+          const px = r.c > 0 ? r.c : (r.px_bid > 0 ? r.px_bid : 0);
+          if(r.symbol && px > 0) map[String(r.symbol).toUpperCase()] = px;
+        });
+      };
+      await cargar(stRes);
+      await cargar(ceRes);
+      if(Object.keys(map).length === 0) throw new Error('Cotizaciones vacías');
+      accionesAuto = { map, ts: Date.now(), error:false, intentado:true };
+    }catch(e){
+      // Si falla, se conservan los últimos precios que habían llegado (si los hubo)
+      accionesAuto = { map: accionesAuto.map || {}, ts: accionesAuto.ts, error:true, intentado:true };
+      console.error('No se pudieron cargar las cotizaciones automáticas', e);
+    }
+  }
+
+  async function fetchCclHist(){
+    try{
+      const res = await fetch(CCL_HIST_URL);
+      if(!res.ok) throw new Error('Respuesta no válida del histórico del CCL');
+      const data = await res.json();
+      if(!Array.isArray(data) || !data.length) throw new Error('Histórico del CCL vacío');
+      data.sort((a,b) => a.fecha.localeCompare(b.fecha));
+      cclHistData = data;
+      cclLookup = buildRateLookupFromArray(data);
+    }catch(e){
+      console.error('No se pudo cargar el histórico del CCL (se usa el blue)', e);
+    }
+  }
+
+  async function fetchCclLive(){
+    try{
+      const res = await fetch(LIVE_CCL_URL);
+      if(!res.ok) throw new Error('Respuesta no válida del CCL en vivo');
+      const data = await res.json();
+      if(data && data.venta) liveCcl = data;
+    }catch(e){
+      console.error('No se pudo cargar el CCL en vivo (se usa el blue)', e);
+    }
+  }
+
+  async function fetchInflacion(){
+    try{
+      const res = await fetch(INFLACION_URL);
+      if(!res.ok) throw new Error('Respuesta no válida de inflación');
+      const data = await res.json();
+      if(Array.isArray(data) && data.length){
+        inflacionData = data.slice().sort((a,b) => (a.fecha || '').localeCompare(b.fecha || ''));
+      }
+    }catch(e){
+      console.error('No se pudo cargar la inflación', e);
+    }
+  }
+
+  async function fetchAccionesExtras(){
+    await Promise.allSettled([fetchPreciosAuto(), fetchCclHist(), fetchCclLive(), fetchInflacion()]);
+    renderAcciones();
+    renderPatrimonio();
+    checkAccionesAlertas();
+    guardarSnapshotCartera();
+  }
+
+  // ----- foto diaria de la cartera (para el gráfico de evolución) -----
+
+  function guardarSnapshotCartera(){
+    const c = calcularCartera();
+    if(!c.posiciones.length || c.sinPrecio > 0 || !c.rateNow) return;
+    const rate = c.rateNow;
+    const valorTotalArs = c.valorArs + c.valorUsd * rate;
+    const payload = {
+      fecha: todayKey(),
+      valorArs: redondear2(c.valorArs), valorUsd: redondear2(c.valorUsd),
+      invertidoArs: redondear2(c.invertidoArs), invertidoUsd: redondear2(c.invertidoUsd),
+      ccl: redondear2(rate),
+      valorTotalArs: redondear2(valorTotalArs),
+      valorTotalUsd: redondear2(valorTotalArs / rate),
+      invertidoTotalArs: redondear2(c.invertidoArs + c.invertidoUsd * rate),
+      posiciones: c.posiciones.reduce((o,p) => { o[p.id] = redondear2(p.valorPesosEq != null ? p.valorPesosEq : 0); return o; }, {}),
+    };
+    const json = JSON.stringify(payload);
+    if(json === ultimoSnapshotJson) return;
+    ultimoSnapshotJson = json;
+    snapshotsRef.doc(payload.fecha)
+      .set(Object.assign({}, payload, { updatedAt: firebase.firestore.FieldValue.serverTimestamp() }), { merge:true })
+      .catch((e) => console.error('No se pudo guardar la foto diaria de la cartera', e));
+  }
+
+  function initSnapshotsSync(){
+    snapshotsRef.onSnapshot((snapshot) => {
+      allSnapshots = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }))
+        .sort((a,b) => (a.fecha || a.id).localeCompare(b.fecha || b.id));
+      renderAccionesEvolucion();
+      renderAccionesPosiciones();
+      renderAhorrosChart();
+    }, (err) => console.error('Error sincronizando la evolución de la cartera', err));
+  }
+
+  // ----- alertas -----
+
+  function checkAccionesAlertas(){
+    if(!alertasListas) return;
+    const c = calcularCartera();
+    const hoyKey = todayKey();
+    c.posiciones.forEach(p => {
+      if(!p.conPrecio || !p.meta) return;
+      const m = p.meta;
+      const caida = parseFloat(m.alertaCaidaPct);
+      const suba = parseFloat(m.alertaSubaPct);
+      const objetivo = parseFloat(m.precioObjetivo);
+      const nombre = p.empresa + ' (' + p.moneda + ')';
+      const pct = p.pctNoReal * 100;
+      const disparar = (tipo, titulo, msg) => {
+        const dedupeKey = 'accion_' + p.id + '_' + tipo + '_' + hoyKey;
+        if(avisosAccionesEnviados.has(dedupeKey)) return;
+        if(allAlertas.some(a => a.dedupeKey === dedupeKey)){ avisosAccionesEnviados.add(dedupeKey); return; }
+        avisosAccionesEnviados.add(dedupeKey);
+        notify(titulo, msg, dedupeKey);
+      };
+      if(caida > 0 && pct <= -caida){
+        disparar('caida', 'Posición en baja', nombre + ' está ' + Math.abs(pct).toFixed(1) + '% por debajo de tu precio promedio de compra.');
+      }
+      if(suba > 0 && pct >= suba){
+        disparar('suba', 'Posición en alza', nombre + ' está ' + pct.toFixed(1) + '% por encima de tu precio promedio de compra.');
+      }
+      if(objetivo > 0 && p.precio >= objetivo){
+        disparar('objetivo', 'Precio objetivo alcanzado', nombre + ' llegó a ' + fmtPrecio(p.precio, p.moneda) + ' (objetivo ' + fmtPrecio(objetivo, p.moneda) + ').');
+      }
+    });
+  }
+
+  // ----- render -----
+
+  function setResultado(el, valor, moneda, base){
+    if(!el) return;
+    const pct = base > 0 ? valor / base : null;
+    el.className = valor >= 0 ? 'ing' : 'egr';
+    el.textContent = (valor >= 0 ? '+' : '−') + fmtMoneda(Math.abs(valor), moneda) + (pct != null ? ' (' + pctTxt(pct) + ')' : '');
+  }
+
+  function setTxt(id, txt){
+    const el = document.getElementById(id);
+    if(el) el.textContent = txt;
+  }
+
+  function textoEstadoCotizaciones(c){
+    const partes = [];
+    if(accionesAuto.ts){
+      const hora = new Date(accionesAuto.ts).toLocaleTimeString('es-AR', { hour:'2-digit', minute:'2-digit' });
+      partes.push('Cotizaciones automáticas (data912, con unas 2 hs de demora): actualizadas ' + hora + (accionesAuto.error ? ', pero el último intento falló' : ''));
+    }else if(accionesAuto.intentado && accionesAuto.error){
+      partes.push('No se pudieron cargar las cotizaciones automáticas. Cargá el precio a mano en cada posición ("Precio / alertas").');
+    }else{
+      partes.push('Cargando cotizaciones…');
+    }
+    if(c.rateNow) partes.push('Dólar de referencia: ' + fmt(c.rateNow) + ' (' + c.rateTipo + ')');
+    if(c.sinPrecio > 0) partes.push(c.sinPrecio === 1 ? '1 posición sin precio (se cuenta a costo)' : c.sinPrecio + ' posiciones sin precio (se cuentan a costo)');
+    return partes.join(' · ');
+  }
+
+  function renderAccionesResumen(c){
+    setTxt('accValorArs', fmt(c.valorArs));
+    setTxt('accInvArs', fmt(c.invertidoArs));
+    setResultado(document.getElementById('accResArs'), c.gananciaNoRealArs, 'ARS', c.baseConPrecioArs);
+    setTxt('accValorUsd', fmtUsd(c.valorUsd));
+    setTxt('accInvUsd', fmtUsd(c.invertidoUsd));
+    setResultado(document.getElementById('accResUsd'), c.gananciaNoRealUsd, 'USD', c.baseConPrecioUsd);
+    setTxt('accValorArsEquiv', c.rateNow ? '≈ ' + fmtUsd(c.valorArs / c.rateNow) : '');
+    setTxt('accValorUsdEquiv', c.rateNow ? '≈ ' + fmt(c.valorUsd * c.rateNow) : '');
+
+    const totalEl = document.getElementById('accTotalLinea');
+    if(totalEl){
+      if(c.rateNow && c.posiciones.length){
+        const total = c.valorArs + c.valorUsd * c.rateNow;
+        const base = c.invertidoArs + c.invertidoUsd * c.rateNow;
+        totalEl.textContent = 'Total cartera (pesos + dólares al ' + c.rateTipo.split(',')[0] + ' ' + fmt(c.rateNow) + '): ' + fmt(total)
+          + ' · Invertido: ' + fmt(base);
+      }else{
+        totalEl.textContent = '';
+      }
+    }
+    setTxt('accCotizStatus', textoEstadoCotizaciones(c));
+  }
+
+  function renderAccionesChart(c){
     const canvas = document.getElementById('accionesChart');
     if(!canvas) return;
-    const todas = agruparTenencias();
-    const tenencias = todas.filter(t => t.cantidadTotalActual > 0);
     const wrap = canvas.closest('.acciones-chart-wrap');
     const totalEl = document.getElementById('accionesInvertidoTotal');
     const gananciaEl = document.getElementById('accionesGananciaRealizada');
+    const legendEl = document.getElementById('accionesLegend');
+    const todas = agruparTenencias();
 
-    // Invertido total y ganancia realizada se calculan sobre todas las empresas
-    // (incluidas las ya vendidas por completo), no solo las que quedan en el gráfico.
+    // "Invertido" y "Ganancia realizada" se calculan con todas las empresas,
+    // incluidas las vendidas por completo.
     if(totalEl){
-      const totalInvertidoArs = todas.reduce((s,t) => s + t.ARS.invertidoActual, 0);
-      const totalInvertidoUsd = todas.reduce((s,t) => s + t.USD.invertidoActual, 0);
+      const invArs = todas.reduce((s,t) => s + t.ARS.invertidoActual, 0);
+      const invUsd = todas.reduce((s,t) => s + t.USD.invertidoActual, 0);
       const partes = [];
-      if(totalInvertidoArs) partes.push(fmt(totalInvertidoArs));
-      if(totalInvertidoUsd) partes.push(fmtUsd(totalInvertidoUsd));
-      totalEl.textContent = todas.length ? ('Invertido total (a precio de compra): ' + (partes.length ? partes.join(' + ') : fmt(0))) : '';
+      if(invArs) partes.push(fmt(invArs));
+      if(invUsd) partes.push(fmtUsd(invUsd));
+      totalEl.textContent = todas.length ? ('Invertido total (a precio de compra, con comisiones): ' + (partes.length ? partes.join(' + ') : fmt(0))) : '';
     }
     if(gananciaEl){
       const hayVentas = todas.some(t => t.ARS.cantidadVendida > 0 || t.USD.cantidadVendida > 0);
       if(hayVentas){
-        const gananciaArs = todas.reduce((s,t) => s + t.gananciaTotalArs, 0);
-        const gananciaUsd = todas.reduce((s,t) => s + t.gananciaTotalUsd, 0);
+        const gArs = todas.reduce((s,t) => s + t.gananciaTotalArs, 0);
+        const gUsd = todas.reduce((s,t) => s + t.gananciaTotalUsd, 0);
         const partesG = [];
-        if(gananciaArs) partesG.push((gananciaArs>=0?'+':'−')+fmt(Math.abs(gananciaArs)));
-        if(gananciaUsd) partesG.push((gananciaUsd>=0?'+':'−')+fmtUsd(Math.abs(gananciaUsd)));
-        gananciaEl.textContent = 'Ganancia realizada (vendido): ' + (partesG.length ? partesG.join(' + ') : fmt(0));
+        if(gArs) partesG.push((gArs >= 0 ? '+' : '−') + fmt(Math.abs(gArs)));
+        if(gUsd) partesG.push((gUsd >= 0 ? '+' : '−') + fmtUsd(Math.abs(gUsd)));
+        gananciaEl.textContent = 'Ganancia realizada (vendido, neta de comisiones): ' + (partesG.length ? partesG.join(' + ') : fmt(0));
       }else{
         gananciaEl.textContent = '';
       }
     }
 
-    if(tenencias.length === 0){
+    // La torta se arma por valor de mercado (en pesos), no por cantidad de acciones
+    const porEmpresa = {};
+    c.posiciones.forEach(p => {
+      if(p.valorPesosEq == null || p.valorPesosEq <= 0) return;
+      porEmpresa[p.empresa] = (porEmpresa[p.empresa] || 0) + p.valorPesosEq;
+    });
+    const items = Object.keys(porEmpresa).map(e => ({ empresa: e, valor: porEmpresa[e] })).sort((a,b) => b.valor - a.valor);
+
+    if(items.length === 0){
       if(accionesChart){ accionesChart.destroy(); accionesChart = null; }
       if(wrap) wrap.setAttribute('data-empty','true');
-      const legendEl = document.getElementById('accionesLegend');
       if(legendEl) legendEl.innerHTML = '';
       return;
     }
     if(wrap) wrap.removeAttribute('data-empty');
 
-    const totalAcciones = tenencias.reduce((s,t) => s + t.cantidadTotalActual, 0);
-    const colores = tenencias.map((t,i) => colorParaEmpresa(t.empresa, i));
+    const total = items.reduce((s,i) => s + i.valor, 0);
+    const colores = items.map((it,i) => colorParaEmpresa(it.empresa, i));
 
     if(accionesChart) accionesChart.destroy();
     accionesChart = new Chart(canvas, {
       type:'pie',
       data:{
-        labels: tenencias.map(t => t.empresa),
+        labels: items.map(it => it.empresa),
         datasets:[{
-          data: tenencias.map(t => t.cantidadTotalActual),
+          data: items.map(it => it.valor),
           backgroundColor: colores,
           borderColor: '#1c2028',
           borderWidth: 2,
@@ -1744,9 +2233,8 @@
           tooltip:{
             callbacks:{
               label:(ctx)=>{
-                const cantidad = ctx.parsed;
-                const pct = totalAcciones ? (cantidad / totalAcciones * 100) : 0;
-                return ctx.label + ': ' + cantidad + ' acción' + (cantidad===1?'':'es') + ' (' + pct.toFixed(1) + '%)';
+                const pct = total ? (ctx.parsed / total * 100) : 0;
+                return ctx.label + ': ' + fmt(ctx.parsed) + ' (' + pct.toFixed(1) + '%)';
               },
             },
           },
@@ -1754,58 +2242,294 @@
       },
     });
 
-    const legendEl = document.getElementById('accionesLegend');
     if(legendEl){
-      legendEl.innerHTML = tenencias.map((t,i) => {
-        const pct = totalAcciones ? (t.cantidadTotalActual / totalAcciones * 100) : 0;
-        return '<span><span class="dot" style="background:'+colores[i]+'"></span>'+t.empresa+' · '+pct.toFixed(1)+'%</span>';
+      legendEl.innerHTML = items.map((it,i) => {
+        const pct = total ? (it.valor / total * 100) : 0;
+        return '<span><span class="dot" style="background:'+colores[i]+'"></span>'+esc(it.empresa)+' · '+pct.toFixed(1)+'% · '+fmt(it.valor)+'</span>';
       }).join('');
     }
   }
 
-  function renderAccionesTenencias(){
-    const listEl = document.getElementById('accionesTenenciasList');
-    if(!listEl) return;
-    const tenencias = agruparTenencias().filter(t => t.cantidadTotalActual > 0 || t.ARS.cantidadVendida > 0 || t.USD.cantidadVendida > 0);
-    if(tenencias.length === 0){
-      listEl.innerHTML = '<p class="log-empty">Todavía no cargaste acciones.</p>';
+  // Una línea por posición (empresa + moneda): valor de mercado (fotos diarias) o lo invertido
+  // acumulado (reconstruido con tus compras y ventas). Todo expresado en pesos.
+  function renderAccionesPosiciones(c){
+    const canvas = document.getElementById('accionesPosChart');
+    if(!canvas) return;
+    c = c || calcularCartera();
+    const legendEl = document.getElementById('accionesPosLegend');
+    const noteEl = document.getElementById('accionesPosNote');
+    if(accionesPosChart){ accionesPosChart.destroy(); accionesPosChart = null; }
+    const pos = c.posiciones;
+    if(!pos.length){
+      if(legendEl) legendEl.innerHTML = '';
+      if(noteEl) noteEl.textContent = 'Todavía no cargaste acciones.';
       return;
     }
-    const totalActual = tenencias.reduce((s,t) => s + t.cantidadTotalActual, 0);
-    listEl.innerHTML = tenencias.map(t => {
-      const cerrada = t.cantidadTotalActual === 0;
-      const pct = (!cerrada && totalActual) ? (t.cantidadTotalActual / totalActual * 100) : 0;
+    const rateFor = rateLookupAcciones();
+    const hoy = todayKey();
+    const modo = accionesPosModo;
+    const empConAmbas = {};
+    pos.forEach(p => { empConAmbas[p.empresa] = (empConAmbas[p.empresa] || 0) + 1; });
+    const nombre = (p) => p.empresa + (empConAmbas[p.empresa] > 1 ? (p.moneda === 'USD' ? ' (US$)' : ' ($)') : '');
 
-      const partesInvertido = [];
-      if(t.ARS.invertidoActual) partesInvertido.push(fmt(t.ARS.invertidoActual));
-      if(t.USD.invertidoActual) partesInvertido.push(fmtUsd(t.USD.invertidoActual));
-      const invertidoTexto = partesInvertido.length ? partesInvertido.join(' + ') : fmt(0);
+    // Eventos por posición, de lo más viejo a lo más nuevo (compras antes que ventas el mismo día)
+    const eventos = {};
+    allAcciones.forEach(a => {
+      const id = posId(a.empresa, a.moneda);
+      (eventos[id] = eventos[id] || []).push(a);
+    });
+    Object.keys(eventos).forEach(id => eventos[id].sort((x,y) => {
+      const f = (x.fecha || '').localeCompare(y.fecha || '');
+      if(f) return f;
+      return (esVenta(x) ? 1 : 0) - (esVenta(y) ? 1 : 0);
+    }));
 
-      const precioPromArs = t.ARS.cantidadComprada ? fmt(t.ARS.precioProm) + '/acción (ARS)' : '';
-      const precioPromUsd = t.USD.cantidadComprada ? fmtUsd(t.USD.precioProm) + '/acción (USD)' : '';
-      const precioProm = [precioPromArs, precioPromUsd].filter(Boolean).join(' · ');
+    const fechasSet = {};
+    pos.forEach(p => (eventos[p.id] || []).forEach(a => { if(a.fecha) fechasSet[a.fecha] = true; }));
+    allSnapshots.forEach(sn => { fechasSet[sn.fecha || sn.id] = true; });
+    fechasSet[hoy] = true;
+    const fechas = Object.keys(fechasSet).sort();
 
-      const partesGanancia = [];
-      if(t.ARS.cantidadVendida) partesGanancia.push((t.gananciaTotalArs>=0?'+':'−')+fmt(Math.abs(t.gananciaTotalArs)));
-      if(t.USD.cantidadVendida) partesGanancia.push((t.gananciaTotalUsd>=0?'+':'−')+fmtUsd(Math.abs(t.gananciaTotalUsd)));
-      const gananciaTexto = partesGanancia.length ? (' · Ganancia realizada: '+partesGanancia.join(' + ')) : '';
+    const datasets = pos.map(p => {
+      const evs = eventos[p.id] || [];
+      let i = 0, qty = 0, costo = 0, snapIdx = 0, ultimoSnap = null;
+      const data = [], cants = [];
+      fechas.forEach(f => {
+        while(i < evs.length && (evs[i].fecha || '') <= f){
+          const a = evs[i], com = Number(a.comision) || 0;
+          if(esVenta(a)){
+            const prom = qty > 0 ? costo / qty : 0;
+            qty = Math.max(0, qty - a.cantidad);
+            costo = Math.max(0, costo - prom * a.cantidad);
+          }else{
+            qty += a.cantidad; costo += a.cantidad * a.precio + com;
+          }
+          i++;
+        }
+        cants.push(qty);
+        if(modo === 'invertido'){
+          const r = p.moneda === 'USD' ? (rateFor(f) || c.rateNow || 0) : 1;
+          data.push(qty > 1e-9 ? costo * r : null);
+        }else{
+          while(snapIdx < allSnapshots.length && (allSnapshots[snapIdx].fecha || allSnapshots[snapIdx].id) <= f){
+            ultimoSnap = allSnapshots[snapIdx]; snapIdx++;
+          }
+          let v = null;
+          if(f === hoy) v = p.valorPesosEq;
+          else if(ultimoSnap && ultimoSnap.posiciones && ultimoSnap.posiciones[p.id] != null && qty > 1e-9) v = ultimoSnap.posiciones[p.id];
+          data.push(v);
+        }
+      });
+      const color = colorParaEmpresa(p.empresa, 0);
+      return {
+        label: nombre(p), data, cants, borderColor: color, backgroundColor: color,
+        borderWidth:2, pointRadius: fechas.length < 15 ? 4 : 2, pointHoverRadius:5,
+        tension:0.2, fill:false, spanGaps:true,
+        borderDash: p.moneda === 'USD' ? [6,4] : [],
+      };
+    });
 
-      const estadoTexto = cerrada
-        ? 'Posición cerrada (vendida por completo)'
-        : (pct.toFixed(1)+'% de la cartera · '+t.cantidadTotalActual+' acc. actuales');
+    if(legendEl){
+      legendEl.innerHTML = datasets.map(d => '<span><span class="dot" style="background:'+d.borderColor+'"></span>'+esc(d.label)+'</span>').join('');
+    }
+    if(noteEl){
+      const conSnap = allSnapshots.length;
+      noteEl.textContent = modo === 'valor'
+        ? 'Valor en pesos de cada posición (las de dólares, al CCL del día; van punteadas). Arranca cuando se guardó la primera foto diaria y se completa con el uso' + (conSnap ? ' (' + conSnap + ' foto' + (conSnap === 1 ? '' : 's') + ' hasta ahora).' : '.') + ' Al pasar el dedo o el mouse ves la cantidad acumulada.'
+        : 'Lo que fuiste poniendo en cada posición (a precio de compra, con comisiones), reconstruido desde tus compras y ventas. Las de dólares se pasan a pesos al CCL de cada fecha.';
+    }
 
-      const venderBtn = !cerrada
-        ? '<button type="button" class="ghost vender-accion-btn" data-empresa="'+t.empresa+'">Vender</button>'
-        : '';
+    accionesPosChart = new Chart(canvas, {
+      type:'line',
+      data:{ labels: fechas.map(f => f.slice(5)), datasets },
+      options:{
+        responsive:true,
+        maintainAspectRatio:false,
+        interaction:{ mode:'index', intersect:false },
+        plugins:{
+          legend:{ display:false },
+          tooltip:{
+            mode:'index', intersect:false,
+            callbacks:{
+              label:(ctx)=>{
+                const v = ctx.parsed.y;
+                const cant = ctx.dataset.cants[ctx.dataIndex];
+                return ctx.dataset.label + ': ' + (v == null ? '—' : fmt(v)) + (cant > 0 ? ' · ' + fmtCant(cant) + ' acumuladas' : '');
+              },
+            },
+          },
+        },
+        scales:{
+          x:{ ticks:{ color:'#9a9689', maxRotation:0, autoSkip:true, maxTicksLimit:8 }, grid:{ display:false } },
+          y:{ ticks:{ color:'#9a9689' }, grid:{ color:'#2a2f3a' } },
+        },
+      },
+    });
+  }
 
-      return '<div class="gasto-item '+(cerrada?'egreso':'ingreso')+'">'
-        + '<div class="gasto-item-info">'
-        +   '<span class="gasto-item-desc">'+t.empresa+'</span>'
-        +   '<span class="gasto-item-date">'+estadoTexto+' · Invertido: '+invertidoTexto+(precioProm ? ' · '+precioProm : '')+gananciaTexto+'</span>'
-        + '</div>'
-        + '<div class="gasto-item-actions">'+venderBtn+'</div>'
-        + '</div>';
-    }).join('');
+  function initAccionesPosToggle(){
+    const toggle = document.getElementById('accPosModoToggle');
+    if(!toggle) return;
+    toggle.addEventListener('click', (ev)=>{
+      const btn = ev.target.closest('button[data-modo]');
+      if(!btn) return;
+      toggle.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      accionesPosModo = btn.dataset.modo === 'invertido' ? 'invertido' : 'valor';
+      renderAccionesPosiciones();
+    });
+  }
+
+  function renderAccionesEvolucion(){
+    const canvas = document.getElementById('accionesEvolucionChart');
+    if(!canvas) return;
+    const noteEl = document.getElementById('accionesEvolucionNote');
+    const snaps = allSnapshots;
+    if(accionesEvolucionChart){ accionesEvolucionChart.destroy(); accionesEvolucionChart = null; }
+    if(noteEl){
+      const faltan = calcularCartera().sinPrecio;
+      let nota = '';
+      if(snaps.length === 0){
+        nota = 'Todavía no hay datos. Se guarda una foto del valor de tu cartera por cada día que abrís la app con todas las posiciones valuadas.';
+      }else if(snaps.length < 5){
+        nota = 'Llevás ' + snaps.length + ' día' + (snaps.length === 1 ? '' : 's') + ' registrado' + (snaps.length === 1 ? '' : 's') + '. El gráfico se va completando con el uso: no es un historial ya cargado.';
+      }
+      if(faltan > 0){
+        nota += (nota ? ' ' : '') + 'Hoy no se guarda la foto porque ' + (faltan === 1 ? '1 posición no tiene precio' : faltan + ' posiciones no tienen precio') + ': cargalo en "Precio / alertas" de cada una.';
+      }
+      noteEl.textContent = nota;
+    }
+    if(snaps.length === 0) return;
+
+    accionesEvolucionChart = new Chart(canvas, {
+      type:'line',
+      data:{
+        labels: snaps.map(s => (s.fecha || s.id).slice(5)),
+        datasets:[
+          {
+            label:'Valor (pesos)',
+            data: snaps.map(s => s.valorTotalArs),
+            borderColor:'#d9a441', backgroundColor:'rgba(217,164,65,0.08)',
+            borderWidth:2, pointRadius: snaps.length < 15 ? 4 : 0, pointBackgroundColor:'#d9a441',
+            tension:0.25, fill:true, yAxisID:'y',
+          },
+          {
+            label:'Invertido (pesos)',
+            data: snaps.map(s => s.invertidoTotalArs),
+            borderColor:'#9a9689', borderWidth:2, borderDash:[6,4],
+            pointRadius:0, tension:0.25, fill:false, yAxisID:'y',
+          },
+          {
+            label:'Valor (US$ al CCL)',
+            data: snaps.map(s => s.valorTotalUsd),
+            borderColor:'#3fb897', backgroundColor:'rgba(63,184,151,0.08)',
+            borderWidth:2, pointRadius: snaps.length < 15 ? 4 : 0, pointBackgroundColor:'#3fb897',
+            tension:0.25, fill:false, yAxisID:'y1',
+          },
+        ],
+      },
+      options:{
+        responsive:true,
+        maintainAspectRatio:false,
+        interaction:{ mode:'index', intersect:false },
+        plugins:{
+          legend:{ display:false },
+          tooltip:{
+            mode:'index', intersect:false,
+            callbacks:{
+              label:(ctx)=>{
+                const v = ctx.parsed.y;
+                const esUsd = ctx.dataset.label.indexOf('US$') !== -1;
+                return ctx.dataset.label + ': ' + (v == null ? '—' : (esUsd ? fmtUsd(v) : fmt(v)));
+              },
+            },
+          },
+        },
+        scales:{
+          x:{ ticks:{ color:'#9a9689', maxRotation:0, autoSkip:true, maxTicksLimit:8 }, grid:{ display:false } },
+          y:{ position:'left', ticks:{ color:'#d9a441' }, grid:{ color:'#2a2f3a' } },
+          y1:{ position:'right', ticks:{ color:'#3fb897' }, grid:{ display:false } },
+        },
+      },
+    });
+  }
+
+  function fuenteTexto(p){
+    if(p.fuente === 'auto') return 'cotización automática';
+    return 'cargado a mano' + (p.fechaPrecio ? ' el ' + esc(p.fechaPrecio) : '');
+  }
+
+  function filaPosicionAbierta(p, c){
+    const pct = (c.totalPesosEq > 0 && p.valorPesosEq != null) ? (p.valorPesosEq / c.totalPesosEq * 100) : null;
+    const unidad = p.instrumento === 'fondo' ? 'cuotapartes' : 'unid.';
+    const lineas = [];
+
+    lineas.push(fmtCant(p.cantidad) + ' ' + unidad + (pct != null ? ' · ' + pct.toFixed(1) + '% de la cartera' : '')
+      + ' · Promedio de compra: <b>' + fmtPrecio(p.precioProm, p.moneda) + '</b>');
+
+    if(p.conPrecio){
+      lineas.push('Precio actual: <b>' + fmtPrecio(p.precio, p.moneda) + '</b> (' + fuenteTexto(p) + ') · Valor: <b>' + fmtMoneda(p.valorActual, p.moneda) + '</b>');
+      let res = 'Resultado no realizado: ' + colorMonto(p.gananciaNoReal, p.moneda) + ' (' + colorPct(p.pctNoReal) + ')';
+      if(p.hayVentas) res += ' · Realizado: ' + colorMonto(p.gananciaRealizada, p.moneda);
+      lineas.push(res);
+    }else{
+      lineas.push('Sin precio: tocá "Precio / alertas" para cargarlo (mientras tanto se cuenta a costo: ' + fmtMoneda(p.invertidoActual, p.moneda) + ')');
+    }
+
+    if(p.rendUsd != null && p.rendArs != null){
+      let t = 'Desde la compra · en dólares: ' + colorPct(p.rendUsd) + ' · en pesos: ' + colorPct(p.rendArs);
+      if(p.infl != null){
+        t += ' · inflación: ' + pctTxt(p.infl);
+        if(p.rendReal != null) t += ' → real: ' + colorPct(p.rendReal);
+      }
+      lineas.push(t);
+    }
+
+    if(p.instrumento === 'fondo' && p.tea != null){
+      const meta = accionesSettings.metaAnual;
+      let t = 'Rendimiento anualizado: <b>' + pctTxt(p.tea) + '</b>';
+      if(meta > 0) t += ' · meta ' + meta + '%: ' + ((p.tea * 100) >= meta ? '<span class="pos-up">la alcanza</span>' : '<span class="pos-down">por debajo</span>');
+      if(p.dias < 30) t += ' · período corto, tomalo con cuidado';
+      lineas.push(t);
+    }
+
+    lineas.push('Compra promedio: ' + esc(p.fechaProm) + ' (hace ' + p.dias + ' día' + (p.dias === 1 ? '' : 's') + ')');
+
+    return '<div class="gasto-item posicion ' + (p.conPrecio && p.pctNoReal < 0 ? 'egreso' : 'ingreso') + '">'
+      + '<div class="gasto-item-info pos-info">'
+      +   '<span class="gasto-item-desc">' + esc(p.empresa)
+      +     ' <span class="gasto-item-moneda">' + p.moneda + '</span>'
+      +     ' <span class="gasto-item-moneda tipo">' + esc(INSTRUMENTO_LABEL[p.instrumento] || p.instrumento) + (p.ticker && p.instrumento !== 'fondo' ? ' · ' + esc(p.ticker) : '') + '</span></span>'
+      +   lineas.map(l => '<span class="pos-line">' + l + '</span>').join('')
+      + '</div>'
+      + '<div class="gasto-item-actions pos-actions">'
+      +   '<button type="button" class="ghost vender-accion-btn" data-empresa="' + esc(p.empresa) + '" data-moneda="' + p.moneda + '">Vender</button>'
+      +   '<button type="button" class="ghost pos-edit-btn" data-empresa="' + esc(p.empresa) + '" data-moneda="' + p.moneda + '">Precio / alertas</button>'
+      + '</div>'
+      + '</div>';
+  }
+
+  function filaPosicionCerrada(empresa, moneda, b){
+    const g = b.ganancia;
+    return '<div class="gasto-item posicion egreso">'
+      + '<div class="gasto-item-info pos-info">'
+      +   '<span class="gasto-item-desc">' + esc(empresa) + ' <span class="gasto-item-moneda">' + moneda + '</span></span>'
+      +   '<span class="pos-line">Posición cerrada (vendida por completo) · Ganancia realizada: ' + colorMonto(g, moneda) + '</span>'
+      + '</div>'
+      + '</div>';
+  }
+
+  function renderAccionesTenencias(c){
+    const listEl = document.getElementById('accionesTenenciasList');
+    if(!listEl) return;
+    const filas = c.posiciones.map(p => filaPosicionAbierta(p, c));
+    agruparTenencias().forEach(t => {
+      ['ARS','USD'].forEach(moneda => {
+        const b = t[moneda];
+        if(b.cantidadActual <= 1e-9 && b.cantidadVendida > 0) filas.push(filaPosicionCerrada(t.empresa, moneda, b));
+      });
+    });
+    listEl.innerHTML = filas.length ? filas.join('') : '<p class="log-empty">Todavía no cargaste acciones.</p>';
   }
 
   function renderAccionesMovimientos(){
@@ -1813,12 +2537,14 @@
     if(!listEl) return;
     const compras = allAcciones.filter(a => !esVenta(a));
     renderPaginado('accionesList', compras, (a)=>{
-      const montoFmt = a.moneda === 'USD' ? fmtUsd(a.precio) : fmt(a.precio);
-      const totalFmt = a.moneda === 'USD' ? fmtUsd(a.precio * a.cantidad) : fmt(a.precio * a.cantidad);
+      const comision = Number(a.comision) || 0;
+      const montoFmt = fmtPrecio(a.precio, a.moneda);
+      const totalFmt = fmtMoneda(a.precio * a.cantidad + comision, a.moneda);
+      const tipo = a.instrumento ? (' <span class="gasto-item-moneda tipo">' + esc(INSTRUMENTO_LABEL[a.instrumento] || a.instrumento) + (a.ticker ? ' · ' + esc(a.ticker) : '') + '</span>') : '';
       return '<div class="gasto-item ingreso" data-id="'+a.id+'">'
         + '<div class="gasto-item-info">'
-        +   '<span class="gasto-item-desc">'+a.empresa+' <span class="gasto-item-moneda">'+a.moneda+'</span></span>'
-        +   '<span class="gasto-item-date">'+a.fecha+' · '+a.cantidad+' acc. a '+montoFmt+' · Total '+totalFmt+'</span>'
+        +   '<span class="gasto-item-desc">'+esc(a.empresa)+' <span class="gasto-item-moneda">'+a.moneda+'</span>'+tipo+'</span>'
+        +   '<span class="gasto-item-date">'+esc(a.fecha)+' · '+fmtCant(a.cantidad)+' a '+montoFmt+(comision ? ' + comisión '+fmtMoneda(comision, a.moneda) : '')+' · Total '+totalFmt+(a.movCompraId ? ' · descontado de Ahorros' : '')+'</span>'
         + '</div>'
         + '<div class="gasto-item-actions">'
         +   '<button class="gasto-delete" data-id="'+a.id+'" aria-label="Eliminar compra">✕</button>'
@@ -1836,15 +2562,17 @@
     renderPaginado('accionesVentasList', ventas, (a)=>{
       const t = tenencias.find(x => x.empresa === a.empresa);
       const precioProm = t ? t[a.moneda === 'USD' ? 'USD' : 'ARS'].precioProm : 0;
-      const ganancia = (a.precio - precioProm) * a.cantidad;
-      const montoFmt = a.moneda === 'USD' ? fmtUsd(a.precio) : fmt(a.precio);
-      const totalFmt = a.moneda === 'USD' ? fmtUsd(a.precio * a.cantidad) : fmt(a.precio * a.cantidad);
-      const gananciaFmt = a.moneda === 'USD' ? fmtUsd(Math.abs(ganancia)) : fmt(Math.abs(ganancia));
+      const comision = Number(a.comision) || 0;
+      const neto = a.precio * a.cantidad - comision;
+      const ganancia = neto - precioProm * a.cantidad;
+      const montoFmt = fmtPrecio(a.precio, a.moneda);
+      const netoFmt = fmtMoneda(neto, a.moneda);
+      const gananciaFmt = fmtMoneda(Math.abs(ganancia), a.moneda);
       const sign = ganancia >= 0 ? '+' : '−';
       return '<div class="gasto-item '+(ganancia>=0?'ingreso':'egreso')+'" data-id="'+a.id+'">'
         + '<div class="gasto-item-info">'
-        +   '<span class="gasto-item-desc">'+a.empresa+' <span class="gasto-item-moneda">'+a.moneda+'</span></span>'
-        +   '<span class="gasto-item-date">'+a.fecha+' · '+a.cantidad+' acc. a '+montoFmt+' · Total '+totalFmt+'</span>'
+        +   '<span class="gasto-item-desc">'+esc(a.empresa)+' <span class="gasto-item-moneda">'+a.moneda+'</span></span>'
+        +   '<span class="gasto-item-date">'+esc(a.fecha)+' · '+fmtCant(a.cantidad)+' a '+montoFmt+(comision ? ' − comisión '+fmtMoneda(comision, a.moneda) : '')+' · Neto '+netoFmt+(a.movVentaId ? ' · acreditado en Ahorros' : '')+'</span>'
         + '</div>'
         + '<div class="gasto-item-actions">'
         +   '<span class="gasto-item-amount">'+sign+' '+gananciaFmt+'</span>'
@@ -1856,38 +2584,115 @@
   listRenderers['accionesVentasList'] = renderAccionesVentas;
 
   function renderAcciones(){
-    renderAccionesChart();
-    renderAccionesTenencias();
+    const c = calcularCartera();
+    renderAccionesResumen(c);
+    renderAccionesChart(c);
+    renderAccionesTenencias(c);
     renderAccionesMovimientos();
     renderAccionesVentas();
+    renderAccionesEvolucion();
+    renderAccionesPosiciones(c);
+  }
+
+  // ----- sincronización con Firebase -----
+
+  function reaccionarACambioDeCartera(){
+    renderAcciones();
+    renderPatrimonio();
+    checkAccionesAlertas();
+    guardarSnapshotCartera();
   }
 
   function initAccionesSync(){
     accionesRef.onSnapshot((snapshot)=>{
       const items = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
       allAcciones = ordenarAcciones(items);
-      renderAcciones();
+      reaccionarACambioDeCartera();
     }, (err)=> console.error('Error sincronizando acciones', err));
   }
+
+  function initPreciosSync(){
+    preciosRef.onSnapshot((snapshot)=>{
+      allPreciosMeta = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      reaccionarACambioDeCartera();
+    }, (err)=> console.error('Error sincronizando precios de acciones', err));
+  }
+
+  function initAccionesSettingsSync(){
+    const input = document.getElementById('accMetaAnual');
+    const saveBtn = document.getElementById('accSaveMeta');
+    if(input) input.value = accionesSettings.metaAnual;
+    accionesSettingsRef.onSnapshot((doc)=>{
+      if(doc.exists){
+        const d = doc.data();
+        if(typeof d.metaAnual === 'number') accionesSettings.metaAnual = d.metaAnual;
+      }
+      if(input && document.activeElement !== input) input.value = accionesSettings.metaAnual;
+      renderAcciones();
+    }, (err)=> console.error('Error sincronizando la meta de rendimiento', err));
+    if(saveBtn){
+      saveBtn.addEventListener('click', ()=>{
+        const v = parseFloat(input.value);
+        if(isNaN(v) || v < 0) return;
+        accionesSettingsRef.set({ metaAnual: v }, { merge:true })
+          .then(()=>{
+            const original = saveBtn.textContent;
+            saveBtn.textContent = 'Guardado';
+            setTimeout(()=>{ saveBtn.textContent = original; }, 1500);
+          })
+          .catch((e)=> console.error('No se pudo guardar la meta', e));
+      });
+    }
+  }
+
+  function initAccionesExtrasUi(){
+    const btn = document.getElementById('accRefreshBtn');
+    if(!btn) return;
+    btn.addEventListener('click', async ()=>{
+      btn.disabled = true;
+      const original = btn.textContent;
+      btn.textContent = 'Actualizando…';
+      try{ await fetchAccionesExtras(); }
+      finally{ btn.disabled = false; btn.textContent = original; }
+    });
+  }
+
+  // ----- formulario de compra -----
 
   function initAccionesForm(){
     const form = document.getElementById('accionForm');
     if(!form) return;
     const empresaInput = document.getElementById('accionEmpresa');
+    const tickerInput = document.getElementById('accionTicker');
+    const instrumentoSel = document.getElementById('accionInstrumento');
     const cantidadInput = document.getElementById('accionCantidad');
     const precioInput = document.getElementById('accionPrecio');
+    const comisionInput = document.getElementById('accionComision');
     const fechaInput = document.getElementById('accionFecha');
+    const descontarChk = document.getElementById('accionDescontar');
     const monedaToggle = document.getElementById('accionMonedaToggle');
     let monedaSeleccionada = 'ARS';
 
-    fechaInput.value = new Date().toISOString().slice(0,10);
+    fechaInput.value = todayKey();
 
-    // El nombre de la empresa se guarda siempre en mayúsculas, para que no
-    // queden tenencias separadas por escribir "ypf" una vez y "YPF" otra.
-    empresaInput.addEventListener('input', ()=>{
-      const pos = empresaInput.selectionStart;
-      empresaInput.value = empresaInput.value.toUpperCase();
-      empresaInput.setSelectionRange(pos, pos);
+    function actualizarPlaceholders(){
+      const esFondo = instrumentoSel.value === 'fondo';
+      cantidadInput.placeholder = esFondo ? 'Cantidad de cuotapartes' : 'Cantidad';
+      precioInput.placeholder = (esFondo ? 'Valor de la cuotaparte en ' : 'Precio por unidad en ') + monedaSeleccionada;
+      tickerInput.disabled = esFondo;
+      if(esFondo) tickerInput.value = '';
+    }
+    actualizarPlaceholders();
+    instrumentoSel.addEventListener('change', actualizarPlaceholders);
+
+    // El nombre se guarda siempre en mayúsculas, para que no queden tenencias
+    // separadas por escribir "ypf" una vez y "YPF" otra.
+    [empresaInput, tickerInput].forEach(inp => {
+      inp.addEventListener('input', ()=>{
+        const pos = inp.selectionStart;
+        inp.value = inp.value.toUpperCase();
+        inp.setSelectionRange(pos, pos);
+      });
     });
 
     monedaToggle.addEventListener('click', (ev)=>{
@@ -1896,57 +2701,90 @@
       monedaSeleccionada = btn.dataset.moneda;
       monedaToggle.querySelectorAll('.type-btn').forEach(b=>b.classList.remove('active'));
       btn.classList.add('active');
-      precioInput.placeholder = monedaSeleccionada === 'USD' ? 'Precio por acción en USD' : 'Precio por acción en ARS';
+      actualizarPlaceholders();
     });
 
-    form.addEventListener('submit', (ev)=>{
+    form.addEventListener('submit', async (ev)=>{
       ev.preventDefault();
       const empresa = empresaInput.value.trim().toUpperCase();
+      const instrumento = instrumentoSel.value;
+      const ticker = instrumento === 'fondo' ? '' : tickerInput.value.trim().toUpperCase();
       const cantidad = parseFloat(cantidadInput.value);
       const precio = parseFloat(precioInput.value);
-      const fecha = fechaInput.value || new Date().toISOString().slice(0,10);
-      if(!empresa || !cantidad || cantidad <= 0 || !precio || precio <= 0) return;
+      const comision = parseFloat(comisionInput.value) || 0;
+      const fecha = fechaInput.value || todayKey();
+      if(!empresa || !cantidad || cantidad <= 0 || !precio || precio <= 0 || comision < 0) return;
 
-      accionesRef.add({
-        empresa, cantidad, precio, moneda: monedaSeleccionada, fecha, tipo:'compra',
-        createdAt: firebase.firestore.FieldValue.serverTimestamp(),
-      }).catch((e)=> console.error('No se pudo guardar la compra de acciones', e));
+      try{
+        const batch = db.batch();
+        const accRef = accionesRef.doc();
+        const data = {
+          empresa, instrumento, ticker, cantidad, precio, comision,
+          moneda: monedaSeleccionada, fecha, tipo:'compra',
+          createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+        };
+        if(descontarChk.checked){
+          const movRef = movimientosRef.doc();
+          batch.set(movRef, {
+            tipo:'egreso', moneda: monedaSeleccionada,
+            desc:'Compra ' + (INSTRUMENTO_LABEL[instrumento] || '') + ': ' + empresa,
+            monto: redondear2(cantidad * precio + comision), fecha, seccion:'ahorro',
+            createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+          });
+          data.movCompraId = movRef.id;
+        }
+        batch.set(accRef, data);
+        await batch.commit();
+      }catch(e){
+        console.error('No se pudo guardar la compra de acciones', e);
+        return;
+      }
 
       form.reset();
-      fechaInput.value = new Date().toISOString().slice(0,10);
+      fechaInput.value = todayKey();
       monedaSeleccionada = 'ARS';
       monedaToggle.querySelectorAll('.type-btn').forEach(b=>b.classList.remove('active'));
       monedaToggle.querySelector('[data-moneda="ARS"]').classList.add('active');
-      precioInput.placeholder = 'Precio por acción en ARS';
+      instrumentoSel.value = 'cedear';
+      actualizarPlaceholders();
     });
 
     document.getElementById('accionesList').addEventListener('click', (ev)=>{
       const btn = ev.target.closest('.gasto-delete');
       if(!btn) return;
-      const confirmado = window.confirm('¿Estás seguro que desea eliminar esta compra?');
-      if(!confirmado) return;
-      accionesRef.doc(btn.dataset.id).delete()
-        .catch((e)=> console.error('No se pudo eliminar la compra', e));
+      const a = allAcciones.find(x => x.id === btn.dataset.id);
+      const extra = (a && a.movCompraId) ? ' También se borra el egreso que se descontó de tus Ahorros.' : '';
+      if(!window.confirm('¿Estás seguro que desea eliminar esta compra?' + extra)) return;
+      const batch = db.batch();
+      if(a && a.movCompraId) batch.delete(movimientosRef.doc(a.movCompraId));
+      batch.delete(accionesRef.doc(btn.dataset.id));
+      batch.commit().catch((e)=> console.error('No se pudo eliminar la compra', e));
     });
 
     document.getElementById('accionesVentasList').addEventListener('click', (ev)=>{
       const btn = ev.target.closest('.gasto-delete');
       if(!btn) return;
-      const confirmado = window.confirm('¿Estás seguro que desea eliminar esta venta?');
-      if(!confirmado) return;
-      accionesRef.doc(btn.dataset.id).delete()
-        .catch((e)=> console.error('No se pudo eliminar la venta', e));
+      const a = allAcciones.find(x => x.id === btn.dataset.id);
+      const extra = (a && a.movVentaId) ? ' También se borra el ingreso que se acreditó en tus Ahorros.' : '';
+      if(!window.confirm('¿Estás seguro que desea eliminar esta venta?' + extra)) return;
+      const batch = db.batch();
+      if(a && a.movVentaId) batch.delete(movimientosRef.doc(a.movVentaId));
+      batch.delete(accionesRef.doc(btn.dataset.id));
+      batch.commit().catch((e)=> console.error('No se pudo eliminar la venta', e));
     });
   }
+
+  // ----- panel de venta -----
 
   function initVentaAccionPanel(){
     const tenenciasListEl = document.getElementById('accionesTenenciasList');
     const panel = document.getElementById('ventaAccionPanel');
     const panelNombre = document.getElementById('ventaAccionNombre');
-    const monedaToggle = document.getElementById('ventaAccionMonedaToggle');
     const cantidadInput = document.getElementById('ventaAccionCantidad');
     const precioInput = document.getElementById('ventaAccionPrecio');
+    const comisionInput = document.getElementById('ventaAccionComision');
     const fechaInput = document.getElementById('ventaAccionFecha');
+    const acreditarChk = document.getElementById('ventaAccionAcreditar');
     const confirmarBtn = document.getElementById('ventaAccionConfirmar');
     const cancelarBtn = document.getElementById('ventaAccionCancelar');
     if(!tenenciasListEl || !panel) return;
@@ -1960,7 +2798,7 @@
     function actualizarDisponible(){
       const tenencia = agruparTenencias().find(t => t.empresa === ventaAccionEmpresa);
       const disponible = tenencia ? tenencia[monedaSeleccionada].cantidadActual : 0;
-      panelNombre.textContent = ventaAccionEmpresa + ' · disponibles: ' + disponible + ' acc. (' + monedaSeleccionada + ')';
+      panelNombre.textContent = ventaAccionEmpresa + ' (' + (monedaSeleccionada === 'USD' ? 'dólares' : 'pesos') + ') · disponibles: ' + fmtCant(disponible);
       return disponible;
     }
 
@@ -1968,44 +2806,136 @@
       const btn = ev.target.closest('.vender-accion-btn');
       if(!btn) return;
       ventaAccionEmpresa = btn.dataset.empresa;
-      const tenencia = agruparTenencias().find(t => t.empresa === ventaAccionEmpresa);
-      // Preseleccionar la moneda en la que efectivamente tiene acciones.
-      monedaSeleccionada = (tenencia && tenencia.ARS.cantidadActual > 0) ? 'ARS' : 'USD';
-      monedaToggle.querySelectorAll('.type-btn').forEach(b=>b.classList.toggle('active', b.dataset.moneda === monedaSeleccionada));
+      // La moneda es la de la posición desde donde se tocó "Vender"
+      monedaSeleccionada = btn.dataset.moneda === 'USD' ? 'USD' : 'ARS';
       cantidadInput.value = '';
       precioInput.value = '';
-      fechaInput.value = new Date().toISOString().slice(0,10);
+      comisionInput.value = '';
+      acreditarChk.checked = false;
+      fechaInput.value = todayKey();
       actualizarDisponible();
       panel.removeAttribute('hidden');
       cantidadInput.focus();
     });
 
-    monedaToggle.addEventListener('click', (ev)=>{
-      const btn = ev.target.closest('.type-btn');
-      if(!btn) return;
-      monedaSeleccionada = btn.dataset.moneda;
-      monedaToggle.querySelectorAll('.type-btn').forEach(b=>b.classList.remove('active'));
-      btn.classList.add('active');
-      actualizarDisponible();
-    });
-
     cancelarBtn.addEventListener('click', cerrarPanel);
 
-    confirmarBtn.addEventListener('click', ()=>{
+    confirmarBtn.addEventListener('click', async ()=>{
       if(!ventaAccionEmpresa) return;
       const cantidad = parseFloat(cantidadInput.value);
       const precio = parseFloat(precioInput.value);
-      const fecha = fechaInput.value || new Date().toISOString().slice(0,10);
+      const comision = parseFloat(comisionInput.value) || 0;
+      const fecha = fechaInput.value || todayKey();
       const disponible = actualizarDisponible();
       if(!cantidad || cantidad <= 0){ alert('Ingresá una cantidad válida.'); return; }
-      if(cantidad > disponible){ alert('No podés vender más acciones de las que tenés ('+disponible+' disponibles en '+monedaSeleccionada+').'); return; }
+      if(cantidad > disponible + 1e-9){ alert('No podés vender más de lo que tenés ('+fmtCant(disponible)+' disponibles en '+monedaSeleccionada+').'); return; }
       if(!precio || precio <= 0){ alert('Ingresá un precio de venta válido.'); return; }
+      if(comision < 0){ alert('La comisión no puede ser negativa.'); return; }
 
-      accionesRef.add({
-        empresa: ventaAccionEmpresa, cantidad, precio, moneda: monedaSeleccionada, fecha, tipo:'venta',
-        createdAt: firebase.firestore.FieldValue.serverTimestamp(),
-      }).then(()=> cerrarPanel())
-        .catch((e)=> console.error('No se pudo registrar la venta', e));
+      try{
+        const batch = db.batch();
+        const accRef = accionesRef.doc();
+        const tenencia = agruparTenencias().find(t => t.empresa === ventaAccionEmpresa);
+        const b = tenencia ? tenencia[monedaSeleccionada] : null;
+        const data = {
+          empresa: ventaAccionEmpresa, cantidad, precio, comision, moneda: monedaSeleccionada, fecha, tipo:'venta',
+          instrumento: b ? b.instrumento : '', ticker: b ? b.ticker : '',
+          createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+        };
+        const neto = redondear2(cantidad * precio - comision);
+        if(acreditarChk.checked && neto > 0){
+          const movRef = movimientosRef.doc();
+          batch.set(movRef, {
+            tipo:'ingreso', moneda: monedaSeleccionada, desc:'Venta: ' + ventaAccionEmpresa,
+            monto: neto, fecha, seccion:'ahorro',
+            createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+          });
+          data.movVentaId = movRef.id;
+        }
+        batch.set(accRef, data);
+        await batch.commit();
+        cerrarPanel();
+      }catch(e){
+        console.error('No se pudo registrar la venta', e);
+      }
+    });
+  }
+
+  // ----- panel de precio y alertas por posición -----
+
+  function initPosPanel(){
+    const listEl = document.getElementById('accionesTenenciasList');
+    const panel = document.getElementById('posPanel');
+    if(!listEl || !panel) return;
+    const nombreEl = document.getElementById('posPanelNombre');
+    const instrumentoSel = document.getElementById('posInstrumento');
+    const tickerInput = document.getElementById('posTicker');
+    const precioInput = document.getElementById('posPrecioManual');
+    const usarChk = document.getElementById('posUsarManual');
+    const caidaInput = document.getElementById('posAlertaCaida');
+    const subaInput = document.getElementById('posAlertaSuba');
+    const objetivoInput = document.getElementById('posObjetivo');
+    let posEmpresa = null, posMoneda = 'ARS';
+
+    function cerrar(){
+      posPanelId = null;
+      panel.setAttribute('hidden','');
+    }
+
+    tickerInput.addEventListener('input', ()=>{
+      const pos = tickerInput.selectionStart;
+      tickerInput.value = tickerInput.value.toUpperCase();
+      tickerInput.setSelectionRange(pos, pos);
+    });
+    instrumentoSel.addEventListener('change', ()=>{
+      tickerInput.disabled = instrumentoSel.value === 'fondo';
+    });
+
+    listEl.addEventListener('click', (ev)=>{
+      const btn = ev.target.closest('.pos-edit-btn');
+      if(!btn) return;
+      posEmpresa = btn.dataset.empresa;
+      posMoneda = btn.dataset.moneda === 'USD' ? 'USD' : 'ARS';
+      posPanelId = posId(posEmpresa, posMoneda);
+      const tenencia = agruparTenencias().find(t => t.empresa === posEmpresa);
+      const b = tenencia ? tenencia[posMoneda] : null;
+      const meta = metaDe(posPanelId) || {};
+      nombreEl.textContent = posEmpresa + ' (' + posMoneda + ')';
+      instrumentoSel.value = (b && b.instrumento) || 'accion';
+      tickerInput.value = (b && b.ticker) || '';
+      tickerInput.disabled = instrumentoSel.value === 'fondo';
+      precioInput.value = meta.precioManual > 0 ? meta.precioManual : '';
+      usarChk.checked = !!meta.usarManual;
+      caidaInput.value = meta.alertaCaidaPct || '';
+      subaInput.value = meta.alertaSubaPct || '';
+      objetivoInput.value = meta.precioObjetivo || '';
+      panel.removeAttribute('hidden');
+      panel.scrollIntoView({ block:'nearest' });
+      precioInput.focus();
+    });
+
+    document.getElementById('posCancelar').addEventListener('click', cerrar);
+
+    document.getElementById('posGuardar').addEventListener('click', ()=>{
+      if(!posPanelId) return;
+      const instrumento = instrumentoSel.value;
+      const precioManual = parseFloat(precioInput.value);
+      const tienePrecio = !isNaN(precioManual) && precioManual > 0;
+      const num = (el) => { const v = parseFloat(el.value); return (!isNaN(v) && v > 0) ? v : null; };
+      const meta = metaDe(posPanelId) || {};
+      const payload = {
+        empresa: posEmpresa, moneda: posMoneda, instrumento,
+        ticker: instrumento === 'fondo' ? '' : tickerInput.value.trim().toUpperCase(),
+        precioManual: tienePrecio ? precioManual : null,
+        // La fecha se actualiza solo si el precio cambió
+        fechaPrecio: tienePrecio ? (precioManual === meta.precioManual && meta.fechaPrecio ? meta.fechaPrecio : todayKey()) : null,
+        usarManual: tienePrecio && usarChk.checked,
+        alertaCaidaPct: num(caidaInput), alertaSubaPct: num(subaInput), precioObjetivo: num(objetivoInput),
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+      };
+      preciosRef.doc(posPanelId).set(payload, { merge:true })
+        .then(()=> cerrar())
+        .catch((e)=> console.error('No se pudo guardar el precio y las alertas', e));
     });
   }
 
@@ -2085,10 +3015,19 @@
     initNegocioRangeToggle();
     initAhorrosRangeToggle();
     initAccionesSync();
+    initPreciosSync();
+    initSnapshotsSync();
+    initAccionesSettingsSync();
     initAccionesForm();
     initVentaAccionPanel();
+    initPosPanel();
+    initAccionesExtrasUi();
+    initAccionesPosToggle();
     fetchAll();
     setInterval(fetchAll, POLL_MS);
+    // Cotizaciones de acciones, CCL e inflación: van aparte para que si una API falla no afecte al resto
+    fetchAccionesExtras();
+    setInterval(fetchAccionesExtras, POLL_MS);
   }
 
   // ---------- Acceso privado (Firebase Authentication) ----------
